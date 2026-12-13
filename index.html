@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Our Pictures</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    min-height: 100vh; padding: 32px 24px;
+    background: radial-gradient(120% 80% at 20% 0%, #3a2233 0%, #0d0c10 60%);
+    color: #f5f0ea;
+    font: 18px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  main { width: 100%; max-width: 420px; text-align: center; }
+  .mark {
+    width: 64px; height: 64px; margin: 0 auto 20px; border-radius: 18px;
+    background: linear-gradient(135deg, #ffb48c, #ff7d5c);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 34px;
+  }
+  .mark.ok { background: #8fd6a6; }
+  .mark.bad { background: #ff8f8f; }
+  h1 { font-size: 26px; margin: 0 0 10px; }
+  p { margin: 0 0 22px; color: #cfc8d6; }
+  button {
+    font: inherit; font-weight: 600; color: #1a1216;
+    background: #ffb48c; border: 0; border-radius: 999px;
+    padding: 12px 28px; cursor: pointer;
+  }
+  .small { font-size: 14px; color: #8f889a; margin-top: 28px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="mark" id="mark" aria-hidden="true">&#9673;</div>
+  <h1 id="title">Our Pictures</h1>
+  <p id="message">Opening Google sign-in&hellip;</p>
+  <button id="retry" type="button" hidden>Try again</button>
+  <p class="small">This page only passes a one-time sign-in code from Google to your TV.
+    It never sees your password or your photos.</p>
+</main>
+<script>
+// Sign-in page for the Our Pictures TV app.
+//
+// Google doesn't allow the Photos picker permission in its "enter a code on your
+// phone" sign-in for TVs, and a TV app can't receive connections itself. So:
+//
+//  1. The TV shows a QR code that opens this page with #c=<client id>&s=<PKCE challenge>&t=<topic>.
+//     This page sends the phone to Google's normal sign-in (response_type=code).
+//  2. Google sends the phone back here with ?code=...&state=<topic>.
+//     This page posts the one-time code to the topic on ntfy.sh, a public message relay.
+//  3. The TV, which is polling that topic, picks up the code and redeems it with Google.
+//     Redeeming needs the PKCE verifier (never leaves the TV) and the client secret (only
+//     on the TV), so the code is useless to anyone else who sees it.
+(function () {
+  'use strict';
+
+  var AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
+  var RELAY = 'https://ntfy.sh/';
+  var SCOPE = 'openid email https://www.googleapis.com/auth/photospicker.mediaitems.readonly';
+  var TOPIC = /^[A-Za-z0-9_-]{20,64}$/;
+  var CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
+  var CLIENT = /^[A-Za-z0-9._-]+\.apps\.googleusercontent\.com$/;
+
+  // The redirect URI registered in Google Cloud: this page's address, without index.html.
+  var HERE = location.origin + location.pathname.replace(/index\.html$/, '');
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  function show(title, message, kind) {
+    $('title').textContent = title;
+    $('message').textContent = message;
+    $('mark').className = 'mark' + (kind ? ' ' + kind : '');
+    $('mark').innerHTML = kind === 'ok' ? '&#10003;' : kind === 'bad' ? '!' : '&#9673;';
+  }
+
+  function start(hash) {
+    var clientId = hash.get('c') || '';
+    var challenge = hash.get('s') || '';
+    var topic = hash.get('t') || '';
+    if (!CLIENT.test(clientId) || !CHALLENGE.test(challenge) || !TOPIC.test(topic)) {
+      show('This link is incomplete', 'Scan the QR code on your TV again.', 'bad');
+      return;
+    }
+    var params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: HERE,
+      response_type: 'code',
+      scope: SCOPE,
+      state: topic,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      access_type: 'offline',
+      prompt: 'consent'
+    });
+    location.replace(AUTH_URL + '?' + params.toString());
+  }
+
+  function send(topic, payload, allowed) {
+    $('retry').hidden = true;
+    show('Connecting your TV', 'One moment…');
+    fetch(RELAY + encodeURIComponent(topic), { method: 'POST', body: JSON.stringify(payload) })
+      .then(function (res) {
+        if (!res.ok) throw new Error('Relay answered ' + res.status);
+        if (allowed) {
+          show('You’re connected', 'Look at your TV. You can close this page.', 'ok');
+        } else {
+          show('Access wasn’t allowed', 'Your TV will show a new code if you want to try again.', 'bad');
+        }
+      })
+      .catch(function () {
+        show('Couldn’t reach your TV', 'Check your phone’s internet connection, then try again.', 'bad');
+        $('retry').hidden = false;
+        $('retry').onclick = function () { send(topic, payload, allowed); };
+      });
+  }
+
+  function callback(query) {
+    var topic = query.get('state') || '';
+    var code = query.get('code');
+    var error = query.get('error');
+    // Keep the one-time code out of the address bar and browser history.
+    history.replaceState(null, '', HERE);
+    if (!TOPIC.test(topic)) {
+      show('Something went wrong', 'Scan the QR code on your TV again.', 'bad');
+      return;
+    }
+    if (code) send(topic, { code: code }, true);
+    else send(topic, { error: error || 'unknown' }, false);
+  }
+
+  var query = new URLSearchParams(location.search);
+  var hash = new URLSearchParams(location.hash.replace(/^#/, ''));
+  if (query.has('state') || query.has('code') || query.has('error')) callback(query);
+  else if (hash.has('t')) start(hash);
+  else show('Our Pictures', 'To sign in, scan the QR code on your TV.');
+})();
+</script>
+</body>
+</html>
