@@ -33,7 +33,29 @@
     background: #ffb48c; border: 0; border-radius: 999px;
     padding: 12px 28px; cursor: pointer;
   }
+  button.ghost { background: transparent; color: #ffb48c; box-shadow: inset 0 0 0 2px #ffb48c; }
+  button:disabled { opacity: .5; cursor: default; }
   .small { font-size: 14px; color: #8f889a; margin-top: 28px; }
+  form { text-align: left; }
+  ol { text-align: left; margin: 0 0 20px; padding-left: 22px; color: #cfc8d6; }
+  ol li { margin-bottom: 6px; }
+  label { display: block; font-size: 15px; color: #cfc8d6; margin-bottom: 8px; }
+  textarea {
+    width: 100%; min-height: 84px; resize: vertical; margin-bottom: 12px;
+    font-family: inherit; font-size: 16px; line-height: 1.4; color: #f5f0ea;
+    background: #1d1a22; border: 2px solid #3b3542; border-radius: 14px; padding: 12px 14px;
+  }
+  textarea:focus { outline: none; border-color: #ffb48c; }
+  .buttons { display: flex; gap: 10px; flex-wrap: wrap; }
+  .note { min-height: 1.45em; margin: 14px 0 0; font-size: 15px; }
+  .note.bad { color: #ff9f9f; }
+  .note.ok { color: #9be0b1; }
+  .sent { list-style: none; padding: 0; margin: 18px 0 0; text-align: left; }
+  .sent li {
+    font-size: 14px; color: #cfc8d6; padding: 8px 0 8px 26px; position: relative;
+    border-top: 1px solid #2a2530; word-break: break-all;
+  }
+  .sent li::before { content: "\2713"; position: absolute; left: 4px; color: #8fd6a6; }
 </style>
 </head>
 <body>
@@ -42,7 +64,25 @@
   <h1 id="title">Our Pictures</h1>
   <p id="message">Opening Google sign-in&hellip;</p>
   <button id="retry" type="button" hidden>Try again</button>
-  <p class="small">This page only passes a one-time sign-in code from Google to your TV.
+  <section id="album" hidden>
+    <ol>
+      <li>Open the album in the Google Photos app.</li>
+      <li>Tap <b>Share</b>, then <b>Create link</b> or <b>Copy link</b>.</li>
+      <li>Paste the link below and tap <b>Send to TV</b>.</li>
+    </ol>
+    <form id="album-form" novalidate>
+      <label for="album-link">Shared album link</label>
+      <textarea id="album-link" autocomplete="off" autocapitalize="off" spellcheck="false"
+        placeholder="https://photos.app.goo.gl/…"></textarea>
+      <div class="buttons">
+        <button id="album-send" type="submit">Send to TV</button>
+        <button id="album-paste" class="ghost" type="button" hidden>Paste</button>
+      </div>
+      <p class="note" id="album-note" role="status"></p>
+    </form>
+    <ul class="sent" id="album-sent"></ul>
+  </section>
+  <p class="small" id="small">This page only passes a one-time sign-in code from Google to your TV.
     It never sees your password or your photos.</p>
 </main>
 <script>
@@ -58,6 +98,10 @@
 //  3. The TV, which is polling that topic, picks up the code and redeems it with Google.
 //     Redeeming needs the PKCE verifier (never leaves the TV) and the client secret (only
 //     on the TV), so the code is useless to anyone else who sees it.
+//
+// The same page also sends shared album links: the TV's QR code opens it with #a=<topic>,
+// you paste a Google Photos album link, and the page posts {"album": link} to the topic.
+// The TV then follows that album and saves new photos from it by itself.
 (function () {
   'use strict';
 
@@ -67,6 +111,9 @@
   var TOPIC = /^[A-Za-z0-9_-]{20,64}$/;
   var CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
   var CLIENT = /^[A-Za-z0-9._-]+\.apps\.googleusercontent\.com$/;
+  // Same rule as the TV app (app/js/shared.js): a photos.app.goo.gl link or a
+  // photos.google.com/share/... link, found anywhere in the pasted text.
+  var LINK = /https?:\/\/(?:photos\.app\.goo\.gl\/[A-Za-z0-9_-]+|photos\.google\.com\/(?:u\/\d+\/)?share\/[A-Za-z0-9_-]+(?:\?[^\s"'<>]*)?)/i;
 
   // The redirect URI registered in Google Cloud: this page's address, without index.html.
   var HERE = location.origin + location.pathname.replace(/index\.html$/, '');
@@ -135,11 +182,77 @@
     else send(topic, { error: error || 'unknown' }, false);
   }
 
+  function note(text, kind) {
+    $('album-note').textContent = text;
+    $('album-note').className = 'note' + (kind ? ' ' + kind : '');
+  }
+
+  function albumMode(topic) {
+    if (!TOPIC.test(topic)) {
+      show('This link is incomplete', 'Scan the QR code on your TV again.', 'bad');
+      return;
+    }
+    show('Send an album to your TV',
+      'Your TV will show the album and add new photos from it by itself. The album needs link sharing turned on.');
+    $('album').hidden = false;
+    $('small').textContent = 'The link goes to your TV through ntfy.sh, a public message relay, ' +
+      'on a random channel only your TV knows. Anyone with an album\u2019s link can see that album.';
+    var input = $('album-link');
+    var sending = false;
+
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      $('album-paste').hidden = false;
+      $('album-paste').onclick = function () {
+        navigator.clipboard.readText().then(function (text) {
+          input.value = text;
+          note('');
+        }, function () {
+          note('Couldn\u2019t read the clipboard. Press and hold in the box, then choose Paste.', 'bad');
+        });
+      };
+    }
+
+    $('album-form').onsubmit = function (e) {
+      e.preventDefault();
+      if (sending) return;
+      var m = LINK.exec(input.value || '');
+      if (!m) {
+        note('That doesn\u2019t look like a Google Photos album link. It should start with ' +
+          'https://photos.app.goo.gl/ or https://photos.google.com/share/.', 'bad');
+        return;
+      }
+      var link = m[0].replace(/^http:/i, 'https:');
+      sending = true;
+      $('album-send').disabled = true;
+      note('Sending\u2026');
+      fetch(RELAY + encodeURIComponent(topic), { method: 'POST', body: JSON.stringify({ album: link }) })
+        .then(function (res) {
+          if (!res.ok) throw new Error('Relay answered ' + res.status);
+          var li = document.createElement('li');
+          li.textContent = link;
+          $('album-sent').appendChild(li);
+          input.value = '';
+          note('Sent. Look at your TV. You can send another album.', 'ok');
+        })
+        .catch(function () {
+          note('Couldn\u2019t reach your TV. Check your phone\u2019s internet connection, then try again.', 'bad');
+        })
+        .then(function () {
+          sending = false;
+          $('album-send').disabled = false;
+        });
+    };
+  }
+
+  // A new QR scan can land on this same page with a different #...; start over.
+  window.addEventListener('hashchange', function () { location.reload(); });
+
   var query = new URLSearchParams(location.search);
   var hash = new URLSearchParams(location.hash.replace(/^#/, ''));
   if (query.has('state') || query.has('code') || query.has('error')) callback(query);
+  else if (hash.has('a')) albumMode(hash.get('a') || '');
   else if (hash.has('t')) start(hash);
-  else show('Our Pictures', 'To sign in, scan the QR code on your TV.');
+  else show('Our Pictures', 'Scan the QR code on your TV to sign in or to send it an album.');
 })();
 </script>
 </body>
